@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/../lib/passwords.php';
 ini_set('session.cookie_httponly', '1');
 ini_set('session.cookie_samesite', 'Lax');
 ini_set('session.use_strict_mode', '1');
@@ -145,6 +146,20 @@ if ($type === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         http_response_code(401);
         echo json_encode(['ok' => false, 'error' => 'Invalid username or password']);
         exit;
+    }
+
+    // Upgrade old bcrypt hashes only after a successful password check.
+    if (registryPasswordNeedsRehash($person['password_hash'])) {
+        $hash = registryPasswordHash($password);
+        $stmt = $pdo->prepare("UPDATE people SET password_hash = :h
+                               WHERE person_id = :id AND BINARY password_hash = :old");
+        $stmt->execute([':h' => $hash, ':id' => $person['person_id'], ':old' => $person['password_hash']]);
+        if ($stmt->rowCount() !== 1) {
+            // A concurrent reset/disable must never be overwritten or grant a session.
+            http_response_code(401);
+            echo json_encode(['ok' => false, 'error' => 'Account changed; please sign in again']);
+            exit;
+        }
     }
 
     session_regenerate_id(true);
@@ -1784,7 +1799,7 @@ if ($type === 'person-reset-password' && $_SERVER['REQUEST_METHOD'] === 'POST') 
     }
     $clear = generatePassword(12);
     $pdo->prepare("UPDATE people SET password_hash = :h WHERE person_id = :id")
-        ->execute([':h' => password_hash($clear, PASSWORD_DEFAULT), ':id' => $id]);
+        ->execute([':h' => registryPasswordHash($clear), ':id' => $id]);
     echo json_encode(['ok' => true, 'password' => $clear]);
     exit;
 }
@@ -1844,7 +1859,7 @@ if ($type === 'forgot-password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         "SELECT p.person_id, p.username
          FROM people p
          WHERE p.username = :u AND p.username != ''
-           AND p.deleted_at IS NULL AND p.password_hash != 'disabled'
+           AND p.deleted_at IS NULL AND (p.password_hash IS NULL OR p.password_hash != 'disabled')
          LIMIT 1");
     $stmt->execute([':u' => $input]);
     $person = $stmt->fetch();
@@ -1855,7 +1870,7 @@ if ($type === 'forgot-password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
              FROM people p
              JOIN email_addresses ea ON ea.person_id = p.person_id
              WHERE ea.email_address = :e AND p.username != ''
-               AND p.deleted_at IS NULL AND p.password_hash != 'disabled'
+               AND p.deleted_at IS NULL AND (p.password_hash IS NULL OR p.password_hash != 'disabled')
              LIMIT 1");
         $stmt->execute([':e' => $input]);
         $person = $stmt->fetch();
@@ -1951,7 +1966,7 @@ if ($type === 'reset-password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         exit;
     }
 
-    $hash = password_hash($password, PASSWORD_DEFAULT);
+    $hash = registryPasswordHash($password);
     $pdo->prepare("UPDATE people SET password_hash = :h WHERE person_id = :id")
         ->execute([':h' => $hash, ':id' => $row['person_id']]);
     $pdo->prepare("UPDATE password_resets SET used_at = NOW() WHERE token = :t")
