@@ -90,6 +90,16 @@ try {
 
 $type = $_GET['type'] ?? '';
 
+// Drop sessions whose account has since been disabled or deleted.
+if (!empty($_SESSION['person_id'])) {
+    $stmt = $pdo->prepare(
+        "SELECT 1 FROM people p
+         WHERE p.person_id = :id AND p.username != '' AND p.deleted_at IS NULL
+           AND (p.password_hash IS NULL OR p.password_hash != 'disabled')");
+    $stmt->execute([':id' => $_SESSION['person_id']]);
+    if (!$stmt->fetchColumn()) $_SESSION = [];
+}
+
 // ── Auth helpers ──────────────────────────────────────────────────────
 function requireAuth(int $minRoleId = 1): void {
     if (empty($_SESSION['person_id'])) {
@@ -131,7 +141,7 @@ if ($type === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         "SELECT p.person_id, p.password_hash, p.user_role_id, r.role_name
          FROM people p
          LEFT JOIN user_roles r ON r.user_role_id = p.user_role_id
-         WHERE p.username = :u");
+         WHERE p.username = :u AND p.deleted_at IS NULL");
     $stmt->execute([':u' => $username]);
     $person = $stmt->fetch();
 
@@ -1764,6 +1774,12 @@ function personAdminCheck(PDO $pdo, int $id): array {
     return $row;
 }
 
+// Invalidate outstanding reset links so they cannot revive a locked account.
+function revokeResetTokens(PDO $pdo, int $personId): void {
+    $pdo->prepare("DELETE FROM password_resets WHERE person_id = :id AND used_at IS NULL")
+        ->execute([':id' => $personId]);
+}
+
 function generatePassword(int $length = 12): string {
     $chars = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
     $out = '';
@@ -1798,6 +1814,7 @@ if ($type === 'person-disable-account' && $_SERVER['REQUEST_METHOD'] === 'POST')
     $row  = personAdminCheck($pdo, $id);
     $pdo->prepare("UPDATE people SET password_hash = 'disabled' WHERE person_id = :id")
         ->execute([':id' => $id]);
+    revokeResetTokens($pdo, $id);
     echo json_encode(['ok' => true]);
     exit;
 }
@@ -1811,6 +1828,7 @@ if ($type === 'person-delete-account' && $_SERVER['REQUEST_METHOD'] === 'POST') 
     personAdminCheck($pdo, $id);
     $pdo->prepare("UPDATE people SET username = '', password_hash = NULL, user_role_id = NULL WHERE person_id = :id")
         ->execute([':id' => $id]);
+    revokeResetTokens($pdo, $id);
     echo json_encode(['ok' => true]);
     exit;
 }
@@ -1824,6 +1842,7 @@ if ($type === 'person-delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     personAdminCheck($pdo, $id);
     $pdo->prepare("UPDATE people SET deleted_at = NOW(), password_hash = 'disabled' WHERE person_id = :id")
         ->execute([':id' => $id]);
+    revokeResetTokens($pdo, $id);
     echo json_encode(['ok' => true]);
     exit;
 }
@@ -1844,7 +1863,8 @@ if ($type === 'forgot-password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         "SELECT p.person_id, p.username
          FROM people p
          WHERE p.username = :u AND p.username != ''
-           AND p.deleted_at IS NULL AND p.password_hash != 'disabled'
+           AND p.deleted_at IS NULL
+           AND (p.password_hash IS NULL OR p.password_hash != 'disabled')
          LIMIT 1");
     $stmt->execute([':u' => $input]);
     $person = $stmt->fetch();
@@ -1855,7 +1875,8 @@ if ($type === 'forgot-password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
              FROM people p
              JOIN email_addresses ea ON ea.person_id = p.person_id
              WHERE ea.email_address = :e AND p.username != ''
-               AND p.deleted_at IS NULL AND p.password_hash != 'disabled'
+               AND p.deleted_at IS NULL
+               AND (p.password_hash IS NULL OR p.password_hash != 'disabled')
              LIMIT 1");
         $stmt->execute([':e' => $input]);
         $person = $stmt->fetch();
@@ -1918,8 +1939,12 @@ if ($type === 'check-reset-token') {
         exit;
     }
     $stmt = $pdo->prepare(
-        "SELECT token FROM password_resets
-         WHERE token = :t AND used_at IS NULL AND expires_at > NOW()");
+        "SELECT pr.token
+         FROM password_resets pr
+         JOIN people p ON p.person_id = pr.person_id
+         WHERE pr.token = :t AND pr.used_at IS NULL AND pr.expires_at > NOW()
+           AND p.username != '' AND p.deleted_at IS NULL
+           AND (p.password_hash IS NULL OR p.password_hash != 'disabled')");
     $stmt->execute([':t' => $token]);
     $row = $stmt->fetch();
     echo json_encode(['valid' => (bool)$row]);
@@ -1941,7 +1966,10 @@ if ($type === 'reset-password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $stmt = $pdo->prepare(
         "SELECT pr.person_id
          FROM password_resets pr
-         WHERE pr.token = :t AND pr.used_at IS NULL AND pr.expires_at > NOW()");
+         JOIN people p ON p.person_id = pr.person_id
+         WHERE pr.token = :t AND pr.used_at IS NULL AND pr.expires_at > NOW()
+           AND p.username != '' AND p.deleted_at IS NULL
+           AND (p.password_hash IS NULL OR p.password_hash != 'disabled')");
     $stmt->execute([':t' => $token]);
     $row = $stmt->fetch();
 
