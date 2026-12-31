@@ -25,37 +25,79 @@ function smtpSend(array $env, string $to, string $subject, string $body): bool {
     $pass = $env['MAIL_SMTP_PASS'] ?? '';
     $from = $env['MAIL_FROM']      ?? $user;
 
-    if (!$host || !$user || !$pass) return false;
+    $fail = function (string $why) use ($to): bool {
+        error_log("smtpSend to <{$to}> failed: {$why}");
+        return false;
+    };
 
-    $ctx = stream_context_create(['ssl' => ['verify_peer' => true, 'verify_peer_name' => true]]);
-    $sock = @stream_socket_client("ssl://{$host}:{$port}", $errno, $errstr, 10, STREAM_CLIENT_CONNECT, $ctx);
-    if (!$sock) return false;
+    if (!$host || !$user || !$pass) return $fail('MAIL_SMTP_HOST/USER/PASS not configured');
 
-    $read = fn() => fgets($sock, 512);
+    // 'ssl' = implicit TLS (port 465); 'starttls' = plain connect then upgrade
+    // (587/2525). DigitalOcean blocks 25/465/587 outbound, so relays use 2525.
+    // There is no plaintext option: credentials always travel over TLS.
+    $security = strtolower($env['MAIL_SMTP_SECURITY'] ?? ($port === 465 ? 'ssl' : 'starttls'));
+    if (!in_array($security, ['ssl', 'starttls'], true)) {
+        return $fail("MAIL_SMTP_SECURITY must be 'ssl' or 'starttls', got '{$security}'");
+    }
+
+    $ctx = stream_context_create(['ssl' => ['verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => $host]]);
+    $scheme = $security === 'ssl' ? 'ssl' : 'tcp';
+    $sock = @stream_socket_client("{$scheme}://{$host}:{$port}", $errno, $errstr, 10, STREAM_CLIENT_CONNECT, $ctx);
+    if (!$sock) return $fail("connect {$host}:{$port}: {$errstr}");
+    stream_set_timeout($sock, 15);
+
     $send = fn(string $cmd) => fwrite($sock, $cmd . "\r\n");
+    // Read a (possibly multi-line) reply; true if its code matches $code.
+    $expect = function (string $code, string $stage) use ($sock, $fail): bool {
+        $lastReply = '';
+        while (($line = fgets($sock, 1024)) !== false) {
+            $lastReply .= $line;
+            if (strlen($line) < 4 || $line[3] !== '-') break;
+        }
+        if (str_starts_with($lastReply, $code)) return true;
+        fclose($sock);
+        return $fail("{$stage}: " . trim($lastReply));
+    };
 
-    $read(); // greeting
-    $send("EHLO localhost");
-    while (($line = $read()) !== false && strlen($line) >= 4 && $line[3] === '-');
-
+    $hostname = gethostname() ?: 'localhost';
+    if (!$expect('220', 'greeting')) return false;
+    $send("EHLO {$hostname}");
+    if (!$expect('250', 'EHLO')) return false;
+    if ($security === 'starttls') {
+        $send("STARTTLS");
+        if (!$expect('220', 'STARTTLS')) return false;
+        if (!@stream_socket_enable_crypto($sock, true, STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT)) {
+            fclose($sock);
+            return $fail('STARTTLS handshake failed');
+        }
+        $send("EHLO {$hostname}");   // capabilities must be re-read after TLS
+        if (!$expect('250', 'EHLO after STARTTLS')) return false;
+    }
     $send("AUTH LOGIN");
-    $read();
+    if (!$expect('334', 'AUTH')) return false;
     $send(base64_encode($user));
-    $read();
+    if (!$expect('334', 'AUTH user')) return false;
     $send(base64_encode($pass));
-    $authReply = $read();
-    if (!str_starts_with(trim($authReply), '235')) { fclose($sock); return false; }
-
+    if (!$expect('235', 'AUTH pass')) return false;
     $send("MAIL FROM:<{$from}>");
-    $read();
+    if (!$expect('250', 'MAIL FROM')) return false;
     $send("RCPT TO:<{$to}>");
-    $read();
+    if (!$expect('250', 'RCPT TO')) return false;
     $send("DATA");
-    $read();
+    if (!$expect('354', 'DATA')) return false;
 
-    $headers = "From: {$from}\r\nTo: {$to}\r\nSubject: {$subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8";
+    $domain  = substr(strrchr($from, '@') ?: '@localhost', 1);
+    $headers = "Date: " . date('r') . "\r\n"
+             . "Message-ID: <" . bin2hex(random_bytes(16)) . "@{$domain}>\r\n"
+             . "From: {$from}\r\nTo: {$to}\r\n"
+             . "Subject: =?UTF-8?B?" . base64_encode($subject) . "?=\r\n"
+             . "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n"
+             . "Content-Transfer-Encoding: 8bit";
+    // Normalize to CRLF and dot-stuff lines beginning with '.'
+    $body = preg_replace('/\r?\n/', "\r\n", $body);
+    $body = preg_replace('/^\./m', '..', $body);
     $send($headers . "\r\n\r\n" . $body . "\r\n.");
-    $read();
+    if (!$expect('250', 'message')) return false;
     $send("QUIT");
     fclose($sock);
     return true;
