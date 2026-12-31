@@ -152,7 +152,7 @@ CREATE TABLE people (
   comments             TEXT            NOT NULL DEFAULT '',
   registrars_comments  TEXT            NOT NULL DEFAULT '',
   is_accepted          VARCHAR(5)      NOT NULL DEFAULT '',
-  password_hash        VARCHAR(255)    DEFAULT NULL,          -- bcrypt; NULL = unmigrated, 'disabled' = locked
+  password_hash        VARCHAR(255)    DEFAULT NULL,          -- PHP password_hash; NULL = unmigrated, 'disabled' = locked
   deleted_at           DATETIME        DEFAULT NULL,          -- soft delete
   PRIMARY KEY (person_id),
   KEY fk_people_user_role (user_role_id),

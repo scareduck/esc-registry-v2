@@ -699,7 +699,7 @@ SET FOREIGN_KEY_CHECKS = 1;
 --     SUM(password_hash = 'disabled')                AS disabled,
 --     SUM(password_hash IS NULL)                     AS unmigrated_need_reset,
 --     SUM(password_hash IS NOT NULL
---         AND password_hash != 'disabled')           AS active_bcrypt
+--         AND password_hash != 'disabled')           AS active_hash
 -- FROM people WHERE username != '';
 --
 -- Cross-check: users in AuthorizationDB with no matching escr2 person
