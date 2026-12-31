@@ -26,37 +26,79 @@ function smtpSend(array $env, string $to, string $subject, string $body): bool {
     $pass = $env['MAIL_SMTP_PASS'] ?? '';
     $from = $env['MAIL_FROM']      ?? $user;
 
-    if (!$host || !$user || !$pass) return false;
+    $fail = function (string $why) use ($to): bool {
+        error_log("smtpSend to <{$to}> failed: {$why}");
+        return false;
+    };
 
-    $ctx = stream_context_create(['ssl' => ['verify_peer' => true, 'verify_peer_name' => true]]);
-    $sock = @stream_socket_client("ssl://{$host}:{$port}", $errno, $errstr, 10, STREAM_CLIENT_CONNECT, $ctx);
-    if (!$sock) return false;
+    if (!$host || !$user || !$pass) return $fail('MAIL_SMTP_HOST/USER/PASS not configured');
 
-    $read = fn() => fgets($sock, 512);
+    // 'ssl' = implicit TLS (port 465); 'starttls' = plain connect then upgrade
+    // (587/2525). DigitalOcean blocks 25/465/587 outbound, so relays use 2525.
+    // There is no plaintext option: credentials always travel over TLS.
+    $security = strtolower($env['MAIL_SMTP_SECURITY'] ?? ($port === 465 ? 'ssl' : 'starttls'));
+    if (!in_array($security, ['ssl', 'starttls'], true)) {
+        return $fail("MAIL_SMTP_SECURITY must be 'ssl' or 'starttls', got '{$security}'");
+    }
+
+    $ctx = stream_context_create(['ssl' => ['verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => $host]]);
+    $scheme = $security === 'ssl' ? 'ssl' : 'tcp';
+    $sock = @stream_socket_client("{$scheme}://{$host}:{$port}", $errno, $errstr, 10, STREAM_CLIENT_CONNECT, $ctx);
+    if (!$sock) return $fail("connect {$host}:{$port}: {$errstr}");
+    stream_set_timeout($sock, 15);
+
     $send = fn(string $cmd) => fwrite($sock, $cmd . "\r\n");
+    // Read a (possibly multi-line) reply; true if its code matches $code.
+    $expect = function (string $code, string $stage) use ($sock, $fail): bool {
+        $lastReply = '';
+        while (($line = fgets($sock, 1024)) !== false) {
+            $lastReply .= $line;
+            if (strlen($line) < 4 || $line[3] !== '-') break;
+        }
+        if (str_starts_with($lastReply, $code)) return true;
+        fclose($sock);
+        return $fail("{$stage}: " . trim($lastReply));
+    };
 
-    $read(); // greeting
-    $send("EHLO localhost");
-    while (($line = $read()) !== false && strlen($line) >= 4 && $line[3] === '-');
-
+    $hostname = gethostname() ?: 'localhost';
+    if (!$expect('220', 'greeting')) return false;
+    $send("EHLO {$hostname}");
+    if (!$expect('250', 'EHLO')) return false;
+    if ($security === 'starttls') {
+        $send("STARTTLS");
+        if (!$expect('220', 'STARTTLS')) return false;
+        if (!@stream_socket_enable_crypto($sock, true, STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT)) {
+            fclose($sock);
+            return $fail('STARTTLS handshake failed');
+        }
+        $send("EHLO {$hostname}");   // capabilities must be re-read after TLS
+        if (!$expect('250', 'EHLO after STARTTLS')) return false;
+    }
     $send("AUTH LOGIN");
-    $read();
+    if (!$expect('334', 'AUTH')) return false;
     $send(base64_encode($user));
-    $read();
+    if (!$expect('334', 'AUTH user')) return false;
     $send(base64_encode($pass));
-    $authReply = $read();
-    if (!str_starts_with(trim($authReply), '235')) { fclose($sock); return false; }
-
+    if (!$expect('235', 'AUTH pass')) return false;
     $send("MAIL FROM:<{$from}>");
-    $read();
+    if (!$expect('250', 'MAIL FROM')) return false;
     $send("RCPT TO:<{$to}>");
-    $read();
+    if (!$expect('250', 'RCPT TO')) return false;
     $send("DATA");
-    $read();
+    if (!$expect('354', 'DATA')) return false;
 
-    $headers = "From: {$from}\r\nTo: {$to}\r\nSubject: {$subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8";
+    $domain  = substr(strrchr($from, '@') ?: '@localhost', 1);
+    $headers = "Date: " . date('r') . "\r\n"
+             . "Message-ID: <" . bin2hex(random_bytes(16)) . "@{$domain}>\r\n"
+             . "From: {$from}\r\nTo: {$to}\r\n"
+             . "Subject: =?UTF-8?B?" . base64_encode($subject) . "?=\r\n"
+             . "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n"
+             . "Content-Transfer-Encoding: 8bit";
+    // Normalize to CRLF and dot-stuff lines beginning with '.'
+    $body = preg_replace('/\r?\n/', "\r\n", $body);
+    $body = preg_replace('/^\./m', '..', $body);
     $send($headers . "\r\n\r\n" . $body . "\r\n.");
-    $read();
+    if (!$expect('250', 'message')) return false;
     $send("QUIT");
     fclose($sock);
     return true;
@@ -90,6 +132,16 @@ try {
 }
 
 $type = $_GET['type'] ?? '';
+
+// Drop sessions whose account has since been disabled or deleted.
+if (!empty($_SESSION['person_id'])) {
+    $stmt = $pdo->prepare(
+        "SELECT 1 FROM people p
+         WHERE p.person_id = :id AND p.username != '' AND p.deleted_at IS NULL
+           AND (p.password_hash IS NULL OR p.password_hash != 'disabled')");
+    $stmt->execute([':id' => $_SESSION['person_id']]);
+    if (!$stmt->fetchColumn()) $_SESSION = [];
+}
 
 // ── Auth helpers ──────────────────────────────────────────────────────
 function requireAuth(int $minRoleId = 1): void {
@@ -132,7 +184,7 @@ if ($type === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         "SELECT p.person_id, p.password_hash, p.user_role_id, r.role_name
          FROM people p
          LEFT JOIN user_roles r ON r.user_role_id = p.user_role_id
-         WHERE p.username = :u");
+         WHERE p.username = :u AND p.deleted_at IS NULL");
     $stmt->execute([':u' => $username]);
     $person = $stmt->fetch();
 
@@ -1779,6 +1831,12 @@ function personAdminCheck(PDO $pdo, int $id): array {
     return $row;
 }
 
+// Invalidate outstanding reset links so they cannot revive a locked account.
+function revokeResetTokens(PDO $pdo, int $personId): void {
+    $pdo->prepare("DELETE FROM password_resets WHERE person_id = :id AND used_at IS NULL")
+        ->execute([':id' => $personId]);
+}
+
 function generatePassword(int $length = 12): string {
     $chars = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
     $out = '';
@@ -1813,6 +1871,7 @@ if ($type === 'person-disable-account' && $_SERVER['REQUEST_METHOD'] === 'POST')
     $row  = personAdminCheck($pdo, $id);
     $pdo->prepare("UPDATE people SET password_hash = 'disabled' WHERE person_id = :id")
         ->execute([':id' => $id]);
+    revokeResetTokens($pdo, $id);
     echo json_encode(['ok' => true]);
     exit;
 }
@@ -1826,6 +1885,7 @@ if ($type === 'person-delete-account' && $_SERVER['REQUEST_METHOD'] === 'POST') 
     personAdminCheck($pdo, $id);
     $pdo->prepare("UPDATE people SET username = '', password_hash = NULL, user_role_id = NULL WHERE person_id = :id")
         ->execute([':id' => $id]);
+    revokeResetTokens($pdo, $id);
     echo json_encode(['ok' => true]);
     exit;
 }
@@ -1839,6 +1899,7 @@ if ($type === 'person-delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     personAdminCheck($pdo, $id);
     $pdo->prepare("UPDATE people SET deleted_at = NOW(), password_hash = 'disabled' WHERE person_id = :id")
         ->execute([':id' => $id]);
+    revokeResetTokens($pdo, $id);
     echo json_encode(['ok' => true]);
     exit;
 }
@@ -1859,7 +1920,8 @@ if ($type === 'forgot-password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         "SELECT p.person_id, p.username
          FROM people p
          WHERE p.username = :u AND p.username != ''
-           AND p.deleted_at IS NULL AND (p.password_hash IS NULL OR p.password_hash != 'disabled')
+           AND p.deleted_at IS NULL
+           AND (p.password_hash IS NULL OR p.password_hash != 'disabled')
          LIMIT 1");
     $stmt->execute([':u' => $input]);
     $person = $stmt->fetch();
@@ -1870,7 +1932,8 @@ if ($type === 'forgot-password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
              FROM people p
              JOIN email_addresses ea ON ea.person_id = p.person_id
              WHERE ea.email_address = :e AND p.username != ''
-               AND p.deleted_at IS NULL AND (p.password_hash IS NULL OR p.password_hash != 'disabled')
+               AND p.deleted_at IS NULL
+               AND (p.password_hash IS NULL OR p.password_hash != 'disabled')
              LIMIT 1");
         $stmt->execute([':e' => $input]);
         $person = $stmt->fetch();
@@ -1933,8 +1996,12 @@ if ($type === 'check-reset-token') {
         exit;
     }
     $stmt = $pdo->prepare(
-        "SELECT token FROM password_resets
-         WHERE token = :t AND used_at IS NULL AND expires_at > NOW()");
+        "SELECT pr.token
+         FROM password_resets pr
+         JOIN people p ON p.person_id = pr.person_id
+         WHERE pr.token = :t AND pr.used_at IS NULL AND pr.expires_at > NOW()
+           AND p.username != '' AND p.deleted_at IS NULL
+           AND (p.password_hash IS NULL OR p.password_hash != 'disabled')");
     $stmt->execute([':t' => $token]);
     $row = $stmt->fetch();
     echo json_encode(['valid' => (bool)$row]);
@@ -1956,7 +2023,10 @@ if ($type === 'reset-password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $stmt = $pdo->prepare(
         "SELECT pr.person_id
          FROM password_resets pr
-         WHERE pr.token = :t AND pr.used_at IS NULL AND pr.expires_at > NOW()");
+         JOIN people p ON p.person_id = pr.person_id
+         WHERE pr.token = :t AND pr.used_at IS NULL AND pr.expires_at > NOW()
+           AND p.username != '' AND p.deleted_at IS NULL
+           AND (p.password_hash IS NULL OR p.password_hash != 'disabled')");
     $stmt->execute([':t' => $token]);
     $row = $stmt->fetch();
 

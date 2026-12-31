@@ -32,6 +32,14 @@ CREATE TABLE IF NOT EXISTS password_resets (
 
 ALTER DATABASE CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
+-- Foreign keys on string columns (country_code/state_code) block CONVERT even
+-- with FOREIGN_KEY_CHECKS=0 (error 1832), so drop them and re-add afterwards.
+ALTER TABLE `states` DROP FOREIGN KEY IF EXISTS `fk_states_country`;
+ALTER TABLE `litters` DROP FOREIGN KEY IF EXISTS `fk_litters_state`;
+ALTER TABLE `breedings` DROP FOREIGN KEY IF EXISTS `fk_breedings_state`;
+ALTER TABLE `postal_addresses` DROP FOREIGN KEY IF EXISTS `fk_postal_state`;
+ALTER TABLE `user_requests` DROP FOREIGN KEY IF EXISTS `fk_user_requests_state`;
+
 ALTER TABLE `breedings` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ALTER TABLE `breeds` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ALTER TABLE `causes_of_death` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
@@ -63,5 +71,11 @@ ALTER TABLE `telephone_number_roles` CONVERT TO CHARACTER SET utf8mb4 COLLATE ut
 ALTER TABLE `telephone_numbers` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ALTER TABLE `user_requests` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ALTER TABLE `user_roles` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+ALTER TABLE `states` ADD CONSTRAINT `fk_states_country` FOREIGN KEY (country_code) REFERENCES countries (country_code);
+ALTER TABLE `litters` ADD CONSTRAINT `fk_litters_state` FOREIGN KEY (country_code, state_code) REFERENCES states (country_code, state_code);
+ALTER TABLE `breedings` ADD CONSTRAINT `fk_breedings_state` FOREIGN KEY (country_code, state_code) REFERENCES states (country_code, state_code);
+ALTER TABLE `postal_addresses` ADD CONSTRAINT `fk_postal_state` FOREIGN KEY (country_code, state_code) REFERENCES states (country_code, state_code);
+ALTER TABLE `user_requests` ADD CONSTRAINT `fk_user_requests_state` FOREIGN KEY (country_code, state_code) REFERENCES states (country_code, state_code);
 
 SET FOREIGN_KEY_CHECKS = 1;
